@@ -1,5 +1,6 @@
 # iz_chat
 LLM chat node for ComfyUI — chat with Vision-Language models directly in the node UI, no workflow execution needed for generation.
+Works with Get/Set nodes (Fast Context etc.), TriggerWord Toggle (Lora Manager), StringConcatenate, LoadImage/LoadImageMask.
 
 ### Installation:
 
