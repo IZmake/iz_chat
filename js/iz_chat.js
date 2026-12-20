@@ -1,6 +1,16 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
+// Dev mode: single source of truth is `dev` in api.py (server). This value is
+// pulled from /iz_chat/status on page load — do not change it here.
+let DEV = false;
+fetch('/iz_chat/status')
+    .then(r => r.json())
+    .then(d => { DEV = !!d.dev; })
+    .catch(() => {});
+const devLog = (...args) => { if (DEV) console.log(...args); };
+const devError = (...args) => { if (DEV) console.error(...args); };
+
 app.registerExtension({
     name: "iz_chat.LLMChat",
 
@@ -364,13 +374,14 @@ app.registerExtension({
             }
 
             function debugListSetGetNodes(context) {
+                if (!DEV) return;
                 const nodes = getAllGraphNodes();
                 if (nodes.length === 0) {
-                    console.log(`[iz_chat] ${context}: No nodes in graph`);
+                    devLog(`[iz_chat] ${context}: No nodes in graph`);
                     return;
                 }
 
-                console.log(`\n[iz_chat] ═══ DEBUG ${context}: Set/Get nodes (${nodes.length} total nodes) ═══`);
+                devLog(`\n[iz_chat] ═══ DEBUG ${context}: Set/Get nodes (${nodes.length} total nodes) ═══`);
                 let found = 0;
 
                 for (const n of nodes) {
@@ -387,18 +398,18 @@ app.registerExtension({
                             return `${w.name}="${v}"`;
                         }).join(", ") : "no widgets";
 
-                        console.log(`[iz_chat]   [${found}] type="${n.type}" id=${n.id} mode=${n.mode} inactive=${isNodeInactive(n)}`);
-                        console.log(`[iz_chat]       widgets: ${widgetList}`);
-                        console.log(`[iz_chat]       inputs: ${n.inputs ? n.inputs.length : 0}, outputs: ${n.outputs ? n.outputs.length : 0}`);
-                        console.log(`[iz_chat]       isSetNode=${isSetNode(n)}, isGetNode=${isGetNode(n)}, setName="${getGetSetName(n)}"`);
+                        devLog(`[iz_chat]   [${found}] type="${n.type}" id=${n.id} mode=${n.mode} inactive=${isNodeInactive(n)}`);
+                        devLog(`[iz_chat]       widgets: ${widgetList}`);
+                        devLog(`[iz_chat]       inputs: ${n.inputs ? n.inputs.length : 0}, outputs: ${n.outputs ? n.outputs.length : 0}`);
+                        devLog(`[iz_chat]       isSetNode=${isSetNode(n)}, isGetNode=${isGetNode(n)}, setName="${getGetSetName(n)}"`);
                     }
                 }
 
                 if (found === 0) {
-                    console.log(`[iz_chat]   No Set/Get nodes found in graph`);
+                    devLog(`[iz_chat]   No Set/Get nodes found in graph`);
                 }
 
-                console.log(`[iz_chat] ═══ END DEBUG ═══\n`);
+                devLog(`[iz_chat] ═══ END DEBUG ═══\n`);
             }
 
             function findSetNodeByName(targetName) {
@@ -510,15 +521,15 @@ app.registerExtension({
 
                 const setNode = findSetNodeByName(setNodeName);
                 if (!setNode) {
-                    console.log(`[iz_chat] ✗ Remote Set "${setNodeName}" NOT FOUND`);
+                    devLog(`[iz_chat] ✗ Remote Set "${setNodeName}" NOT FOUND`);
                     return null;
                 }
 
-                console.log(`[iz_chat] ✓ Remote Set "${setNodeName}" found (id:${setNode.id}, type:${setNode.type})`);
+                devLog(`[iz_chat] ✓ Remote Set "${setNodeName}" found (id:${setNode.id}, type:${setNode.type})`);
 
                 const lastOut = extractFromLastOutput(setNode._lastOutput, 0);
                 if (lastOut) {
-                    console.log(`[iz_chat] ✓ Remote Set → _lastOutput ✓`);
+                    devLog(`[iz_chat] ✓ Remote Set → _lastOutput ✓`);
                     return lastOut;
                 }
 
@@ -530,7 +541,7 @@ app.registerExtension({
                                 const upstream = app.graph.getNodeById(l.origin_id);
                                 const v = resolveValueFromNode(upstream, l.origin_slot, 0, 'STRING');
                                 if (v) {
-                                    console.log(`[iz_chat] ✓ Remote Set → resolved via input ✓`);
+                                    devLog(`[iz_chat] ✓ Remote Set → resolved via input ✓`);
                                     return v;
                                 }
                             }
@@ -555,7 +566,7 @@ app.registerExtension({
                     }
                 }
 
-                console.log(`[iz_chat] ✗ Remote Set "${setNodeName}" → no value found`);
+                devLog(`[iz_chat] ✗ Remote Set "${setNodeName}" → no value found`);
                 return null;
             }
 
@@ -564,11 +575,11 @@ app.registerExtension({
 
                 const setNode = findSetNodeByName(setNodeName);
                 if (!setNode) {
-                    console.log(`[iz_chat] ✗ Remote Set "${setNodeName}" for images NOT FOUND`);
+                    devLog(`[iz_chat] ✗ Remote Set "${setNodeName}" for images NOT FOUND`);
                     return [];
                 }
 
-                console.log(`[iz_chat] ✓ Remote Set "${setNodeName}" for images found (id:${setNode.id})`);
+                devLog(`[iz_chat] ✓ Remote Set "${setNodeName}" for images found (id:${setNode.id})`);
 
                 const urls = [];
                 const visitedNodes = new Set();
@@ -647,10 +658,8 @@ app.registerExtension({
                 const nodeType = (srcNode.type || "").toLowerCase();
                 const comfyClass = (srcNode.comfyClass || "").toLowerCase();
 
-                // ───────────────────────────────────────────────
                 // Support: TriggerWord Toggle (LoraManager)
 				// https://github.com/willmiao/ComfyUI-Lora-Manager
-                // ───────────────────────────────────────────────
                 const isTriggerToggle =
                     nodeType.includes("triggerword toggle") ||
                     comfyClass.includes("triggerword toggle");
@@ -710,11 +719,9 @@ app.registerExtension({
                     }
                 }
 
-                // ───────────────────────────────────────────────
                 // Support: Float Split / iz_float_split 
 				// https://github.com/IZmake/iz_comfy_tools/blob/main/iz_float_split_01.py
 				// https://github.com/IZmake/iz_comfy_tools/blob/main/iz_float_split_05.py
-                // ───────────────────────────────────────────────
                 const isFloatSplitNode =
                     nodeType.includes("iz_float_split") ||
                     nodeType.includes("float split") ||
@@ -756,9 +763,7 @@ app.registerExtension({
                     }
                 }
 
-                // ───────────────────────────────────────────────
                 // Support: StringConcatenate
-                // ───────────────────────────────────────────────
                 if (isStringConcatenateNode(srcNode)) {
                     const separator = getStringConcatenateSeparator(srcNode);
                     const parts = [];
@@ -842,9 +847,7 @@ app.registerExtension({
                     return "";
                 }
 
-                // ───────────────────────────────────────────────
                 // Generic Get/Set support
-                // ───────────────────────────────────────────────
                 if (isGetNode(srcNode)) {
                     const getName = getGetSetName(srcNode);
                     if (!getName) return null;
@@ -1628,7 +1631,7 @@ app.registerExtension({
                         setStatus(`✕ ${result.message}`, "#f66");
                     }
                 } catch (err) {
-                    console.error("[iz_chat]", err);
+                    devError("[iz_chat]", err);
                     setStatus(`✕ ${err.message}`, "#f66");
                 }
 
@@ -1828,7 +1831,7 @@ app.registerExtension({
                         chatHistory = JSON.parse(saved);
                     }
                 } catch (e) {
-                    console.error("[iz_chat] Error loading history:", e);
+                    devError("[iz_chat] Error loading history:", e);
                 }
 
                 updateChatDisplay();
@@ -1892,7 +1895,7 @@ app.registerExtension({
                 } catch (e) {}
             }, 500);
 
-            console.log("[iz_chat] widget created");
+            devLog("[iz_chat] widget created");
         };
     }
 });
