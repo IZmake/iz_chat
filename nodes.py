@@ -75,6 +75,10 @@ class LLMChatCfgNode:
                     "step": 256,
                     "tooltip": "Token limit (statistical only, does not block anything)"
                 }),
+                "vram_mode": (["auto", "after_message", "never"], {
+                    "default": "auto",
+                    "tooltip": "When to free the chat model from GPU. auto: keep it for fast chats but release it before any workflow loads models (recommended). after_message: release after each reply. never: keep it always."
+                }),
             }
         }
 
@@ -85,8 +89,9 @@ class LLMChatCfgNode:
     DESCRIPTION = "Generation settings for iz_chat"
 
     def get_cfg(self, clip, max_length, temperature, top_k, top_p,
-                repetition_penalty, seed, max_image_mp, token_limit):
+                repetition_penalty, seed, max_image_mp, token_limit, vram_mode="auto"):
         chat_api.set_clip_model(clip)
+        chat_api.set_vram_mode(vram_mode)
 
         cfg = {
             "max_length": int(max_length),
@@ -99,7 +104,7 @@ class LLMChatCfgNode:
             "token_limit": int(token_limit),
         }
 
-        print(f"[iz_chat] cfg cached: max_length={max_length}, token_limit={token_limit}, max_image_mp={max_image_mp}")
+        print(f"[iz_chat] cfg cached: max_length={max_length}, token_limit={token_limit}, max_image_mp={max_image_mp}, vram_mode={vram_mode}")
         return (cfg,)
 
 class LLMChatNode:
