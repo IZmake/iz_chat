@@ -59,6 +59,6 @@ https://github.com/user-attachments/assets/f141fc79-c3df-49ed-9d7a-afefbe343677
 - - You can use the chat to change any details you didn't like after using Prompt Enhancer
     
  ### P.S.
-- The nodes were created using Qwen 3.8-Max
+- The nodes were created using Qwen3.8-Max and Qwen4-35B-A3B
 - You can optimize and improve the code—I'm all for it.
 - I'm sorry if any of my points aren't clear. I'm not a native English speaker. I used a translator.
