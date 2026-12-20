@@ -24,9 +24,12 @@ import comfy.model_management
 import comfy.model_prefetch
 import comfy.text_encoders.llama
 
-# ═══════════════════════════════════════════════════════════════════
-# ─── MONKEY-PATCH: Fix MRoPE + Stale CUDA Graphs for Qwen-VL ───
-# ═══════════════════════════════════════════════════════════════════
+# Dev mode: True = verbose debug logs (server + browser; browser reads this flag
+# from /iz_chat/status). False = operational logs only (generation, errors, tqdm, cfg cached).
+dev = False
+
+# Monkey-patch of comfy BaseGenerate.generate: fixes MRoPE position ids for Qwen-VL,
+# guards logits against NaN/Inf, and reuses decode buffers for dynamic VRAM graphs.
 def patched_generate(self, embeds=None, do_sample=True, max_length=256, temperature=1.0,
                      top_k=50, top_p=0.9, min_p=0.0, repetition_penalty=1.0, seed=42,
                      stop_tokens=None, initial_tokens=[], execution_dtype=None,
@@ -56,7 +59,17 @@ def patched_generate(self, embeds=None, do_sample=True, max_length=256, temperat
     generator = torch.Generator(device=device).manual_seed(seed) if do_sample else None
 
     generated_token_ids = []
-    pbar = comfy.utils.ProgressBar(max_length)
+    # ProgressBar is only valid inside a real workflow execution. Outside a prompt
+    # comfy.utils.ProgressBar sends WS "progress" events with a stale prompt_id/node_id,
+    # which breaks other nodes' previews on the frontend. Chat UI progress comes from
+    # /iz_chat/progress polling instead.
+    pbar = None
+    try:
+        from comfy_execution.utils import get_executing_context
+        if get_executing_context() is not None:
+            pbar = comfy.utils.ProgressBar(max_length)
+    except Exception:
+        pbar = None
 
     is_mrope = (
         getattr(self.model.config, 'rope_dims', None) is not None or
@@ -70,7 +83,7 @@ def patched_generate(self, embeds=None, do_sample=True, max_length=256, temperat
     orig_pos_ndim = 3 if is_mrope else 1
     max_pos = None
     prefill_position_ids = position_ids
-    
+
     if position_ids is not None:
         orig_pos_ndim = position_ids.shape[0]
         max_pos = int(position_ids.max())
@@ -78,12 +91,13 @@ def patched_generate(self, embeds=None, do_sample=True, max_length=256, temperat
         seq_len = embeds.shape[1]
         prefill_position_ids = torch.arange(seq_len, device=device).unsqueeze(0).repeat(3, 1)
         max_pos = seq_len - 1
-    # ─────────────────────────────────────────
 
     compile_allocations = getattr(self.model, "graph_dynamic_vbar_blocks", False) and \
                           comfy.model_prefetch.malloc_graph_enabled(device)
     decode_buffers = None
     if compile_allocations and not comfy.model_management.args.disable_cuda_graphs:
+        # Reuse preallocated decode buffers so model.forward doesn't capture a new
+        # CUDA graph with None instead of real tensors on every step.
         init_decode_buffers = getattr(self.model, "init_decode_buffers", None)
         if init_decode_buffers is not None:
             decode_buffers = init_decode_buffers(embeds.shape[0], device, execution_dtype)
@@ -99,7 +113,7 @@ def patched_generate(self, embeds=None, do_sample=True, max_length=256, temperat
                 comfy.model_prefetch.malloc_graph_begin(device)
             embeds = self.model.embed_tokens(decode_tokens).to(execution_dtype)
             current_input_ids = decode_tokens if initial_input_ids is not None else None
-            
+
             if max_pos is not None:
                 next_pos = max_pos + step
                 position_ids = torch.full((orig_pos_ndim, 1), next_pos, device=device, dtype=torch.long)
@@ -148,12 +162,14 @@ def patched_generate(self, embeds=None, do_sample=True, max_length=256, temperat
         del next_token, logits, x, embeds, position_ids
 
         if step > 0 and compile_allocations:
+            # Releases the buffers allocated during forward (pair of malloc_graph_begin)
             comfy.model_prefetch.malloc_graph_end()
 
         token_id = decode_tokens[0].item()
         generated_token_ids.append(token_id)
 
-        pbar.update(1)
+        if pbar is not None:
+            pbar.update(1)
 
         if token_id in stop_tokens:
             break
@@ -161,11 +177,9 @@ def patched_generate(self, embeds=None, do_sample=True, max_length=256, temperat
     return generated_token_ids
 
 comfy.text_encoders.llama.BaseGenerate.generate = patched_generate
-print("[iz_chat API] Final Monkey-patch applied: MRoPE fix + NaN/Inf protection")
+if dev:
+    print("[iz_chat API] Final Monkey-patch applied: MRoPE fix + NaN/Inf protection")
 
-# ═══════════════════════════════════════════════════════════════════
-# ─── Cache ───
-# ═══════════════════════════════════════════════════════════════════
 routes = PromptServer.instance.routes
 
 _cached_clip = None
@@ -189,19 +203,16 @@ _progress = {
     'elapsed': 0.0,
 }
 
-# Thread-safe flag indicating chat generation is in progress
 _is_chat_generating = False
 _generating_lock = threading.Lock()
 
 _workflow_running = False
 _workflow_lock = threading.Lock()
 
-
 def is_chat_generating():
     global _is_chat_generating
     with _generating_lock:
         return _is_chat_generating
-
 
 def _set_generating(value):
     global _is_chat_generating
@@ -209,19 +220,16 @@ def _set_generating(value):
         _is_chat_generating = value
     print(f"[iz_chat API] _is_chat_generating = {value}")
 
-
 def set_workflow_running(value):
     global _workflow_running
     with _workflow_lock:
         _workflow_running = value
     print(f"[iz_chat API] _workflow_running = {value}")
 
-
 def is_workflow_running():
     global _workflow_running
     with _workflow_lock:
         return _workflow_running
-
 
 def set_clip_model(clip):
     global _cached_clip
@@ -229,21 +237,16 @@ def set_clip_model(clip):
     if clip is not None:
         tokenizer = getattr(clip, 'tokenizer', None)
         clip_name = getattr(tokenizer, 'clip_name', 'unknown') if tokenizer else 'unknown'
-        print(f"[iz_chat API] CLIP cached: {type(clip).__name__}, clip_name={clip_name}")
-
+        if dev:
+            print(f"[iz_chat API] CLIP cached: {type(clip).__name__}, clip_name={clip_name}")
 
 def get_clip_model():
     return _cached_clip
-
 
 def set_gen_params(**kwargs):
     global _cached_params
     _cached_params.update(kwargs)
 
-
-# ═══════════════════════════════════════════════════════════════════
-# ─── Image downscaling ───
-# ═══════════════════════════════════════════════════════════════════
 def resize_image_to_mp(img, max_mp, target_size=None):
     from PIL import Image
     import math
@@ -270,7 +273,6 @@ def resize_image_to_mp(img, max_mp, target_size=None):
             img = canvas
 
     return img
-
 
 def decode_image_from_base64(b64_data, max_mp=1.0):
     import numpy as np
@@ -341,10 +343,6 @@ def decode_image_from_base64(b64_data, max_mp=1.0):
     print(f"[iz_chat API] Batch (different sizes, padding): shape={tuple(result.shape)}")
     return result
 
-
-# ═══════════════════════════════════════════════════════════════════
-# ─── Tqdm interceptor ───
-# ═══════════════════════════════════════════════════════════════════
 class TqdmInterceptor:
     PATTERN = re.compile(
         r'(\d+)/(\d+)\s+\[[\d:]+<[\d:]+,\s*([\d.]+)\s*(?:it/s|s/it)\]'
@@ -384,10 +382,6 @@ class TqdmInterceptor:
     def isatty(self):
         return self.original.isatty()
 
-
-# ═══════════════════════════════════════════════════════════════════
-# ─── Prompt building ───
-# ═══════════════════════════════════════════════════════════════════
 def build_prompt(system_prompt, messages):
     parts = []
 
@@ -410,12 +404,10 @@ def build_prompt(system_prompt, messages):
     parts.append("Assistant:")
     return "\n".join(parts)
 
-
 def resolve_seed(seed, force_new=False):
     if force_new or not seed or seed == 0:
         return random.randint(1, 0xffffffffffffffff)
     return int(seed)
-
 
 def _reset_progress(stage=""):
     global _progress
@@ -426,15 +418,10 @@ def _reset_progress(stage=""):
     _progress['speed'] = 0.0
     _progress['elapsed'] = 0.0
 
-
 def _finish_progress():
     global _progress
     _progress['active'] = False
 
-
-# ═══════════════════════════════════════════════════════════════════
-# ─── Generation wrapper ───
-# ═══════════════════════════════════════════════════════════════════
 def do_generate_sync(system_prompt, chat_history, image_b64=None,
                      seed_override=None, force_new_seed=False,
                      max_image_mp=None, max_length=None, seed=None):
@@ -444,7 +431,8 @@ def do_generate_sync(system_prompt, chat_history, image_b64=None,
         return None, None, "CLIP model not loaded. Connect clip to iz_chat_cfg and run workflow."
 
     _set_generating(True)
-    print("[iz_chat API] Generation started, workflow will wait if triggered")
+    if dev:
+        print("[iz_chat API] Generation started, workflow will wait if triggered")
 
     try:
         return _do_generate_inner(system_prompt, chat_history, image_b64,
@@ -452,8 +440,8 @@ def do_generate_sync(system_prompt, chat_history, image_b64=None,
                                   max_image_mp, max_length, seed)
     finally:
         _set_generating(False)
-        print("[iz_chat API] Generation finished, workflow can proceed")
-
+        if dev:
+            print("[iz_chat API] Generation finished, workflow can proceed")
 
 def _do_generate_inner(system_prompt, chat_history, image_b64=None,
                        seed_override=None, force_new_seed=False,
@@ -487,10 +475,11 @@ def _do_generate_inner(system_prompt, chat_history, image_b64=None,
         tokens = _cached_clip.tokenize(prompt, **tokenize_kwargs)
 
         if isinstance(tokens, dict):
-            print(f"[iz_chat API] Tokens: keys={list(tokens.keys())}")
-            for k, v in tokens.items():
-                if hasattr(v, 'shape'):
-                    print(f"[iz_chat API]   {k}: shape={tuple(v.shape)}")
+            if dev:
+                print(f"[iz_chat API] Tokens: keys={list(tokens.keys())}")
+                for k, v in tokens.items():
+                    if hasattr(v, 'shape'):
+                        print(f"[iz_chat API]   {k}: shape={tuple(v.shape)}")
 
     except Exception as e:
         print(f"[iz_chat API] Tokenization error: {e}")
@@ -525,16 +514,15 @@ def _do_generate_inner(system_prompt, chat_history, image_b64=None,
             repetition_penalty=float(_cached_params.get('repetition_penalty', 1.05)),
             seed=actual_seed,
         )
-        
-        # ═══════════════════════════════════════════════════════════════════
-        
+
+        # Prevents VRAM corruption / hangs on later generations when prefetch graphs
+        # are enabled (ComfyUI Issue #16441)
         try:
             if hasattr(comfy.model_prefetch, 'cleanup_prefetch_queues'):
                 comfy.model_prefetch.cleanup_prefetch_queues()
                 print("[iz_chat API] CUDA Graph cache cleaned up (fix for Issue #16441)")
         except Exception as cleanup_err:
             print(f"[iz_chat API] Cleanup warning: {cleanup_err}")
-        # ═══════════════════════════════════════════════════════════════════
 
     except Exception as e:
         print(f"[iz_chat API] Generation error: {e}")
@@ -560,10 +548,6 @@ def _do_generate_inner(system_prompt, chat_history, image_b64=None,
 
     return response_text, actual_seed, None
 
-
-# ═══════════════════════════════════════════════════════════════════
-# ─── POST /iz_chat/generate ───
-# ═══════════════════════════════════════════════════════════════════
 @routes.post('/iz_chat/generate')
 async def generate(request):
     try:
@@ -608,10 +592,6 @@ async def generate(request):
         traceback.print_exc()
         return web.json_response({'success': False, 'message': str(e)})
 
-
-# ═══════════════════════════════════════════════════════════════════
-# ─── POST /iz_chat/regenerate ───
-# ═══════════════════════════════════════════════════════════════════
 @routes.post('/iz_chat/regenerate')
 async def regenerate(request):
     try:
@@ -653,40 +633,25 @@ async def regenerate(request):
         traceback.print_exc()
         return web.json_response({'success': False, 'message': str(e)})
 
-
-# ═══════════════════════════════════════════════════════════════════
-# ─── GET /iz_chat/progress ───
-# ═══════════════════════════════════════════════════════════════════
 @routes.get('/iz_chat/progress')
 async def progress(request):
     return web.json_response(_progress)
 
-
-# ═══════════════════════════════════════════════════════════════════
-# ─── GET /iz_chat/status ───
-# ═══════════════════════════════════════════════════════════════════
 @routes.get('/iz_chat/status')
 async def status(request):
     return web.json_response({
         'model_loaded': _cached_clip is not None,
         'token_limit': _cached_params.get('token_limit', 4096),
         'is_generating': is_chat_generating(),
+        'dev': dev,
     })
 
-
-# ═══════════════════════════════════════════════════════════════════
-# ─── GET /iz_chat/workflow_status ───
-# ═══════════════════════════════════════════════════════════════════
 @routes.get('/iz_chat/workflow_status')
 async def workflow_status(request):
     return web.json_response({
         'workflow_running': is_workflow_running(),
     })
 
-
-# ═══════════════════════════════════════════════════════════════════
-# ─── GET /iz_chat/queue_status ───
-# ═══════════════════════════════════════════════════════════════════
 @routes.get('/iz_chat/queue_status')
 async def queue_status(request):
     """
@@ -713,7 +678,8 @@ async def queue_status(request):
             'active': active,
         })
     except Exception as e:
-        print(f"[iz_chat API] queue_status error: {e}")
+        if dev:
+            print(f"[iz_chat API] queue_status error: {e}")
         return web.json_response({
             'running': 0,
             'pending': 0,
