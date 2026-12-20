@@ -12,7 +12,6 @@ import json
 import time
 from . import api as chat_api
 
-
 class LLMChatCfgNode:
     """Generation settings for iz_chat (includes CLIP loader)"""
 
@@ -103,7 +102,6 @@ class LLMChatCfgNode:
         print(f"[iz_chat] cfg cached: max_length={max_length}, token_limit={token_limit}, max_image_mp={max_image_mp}")
         return (cfg,)
 
-
 class LLMChatNode:
     """Chat with local LLM model via CLIP (with image support)"""
 
@@ -155,38 +153,40 @@ class LLMChatNode:
         Sets _workflow_running flag so chat UI knows workflow is executing.
         Does NOT generate — workflow execution is only for loading the model.
         """
-        print(f"[iz_chat] process_chat called, is_chat_generating={chat_api.is_chat_generating()}")
+        if chat_api.dev:
+            print(f"[iz_chat] process_chat called, is_chat_generating={chat_api.is_chat_generating()}")
 
         # Set workflow running flag (chat UI will block sending)
         chat_api.set_workflow_running(True)
 
         try:
-            # Wait for chat generation to finish if it's running
             max_wait = 300
             waited = 0
             while chat_api.is_chat_generating() and waited < max_wait:
                 time.sleep(0.5)
                 waited += 0.5
-                if int(waited) % 5 == 0:
+                if chat_api.dev and int(waited) % 5 == 0:
                     print(f"[iz_chat] Waiting for chat generation to finish... ({int(waited)}s)")
 
             if chat_api.is_chat_generating():
                 print("[iz_chat] WARNING: Chat generation still running after timeout, proceeding anyway")
             elif waited > 0:
-                print(f"[iz_chat] Chat generation finished, proceeding with workflow (waited {waited:.1f}s)")
+                if chat_api.dev:
+                    print(f"[iz_chat] Chat generation finished, proceeding with workflow (waited {waited:.1f}s)")
             else:
-                print("[iz_chat] No active chat generation, proceeding immediately")
+                if chat_api.dev:
+                    print("[iz_chat] No active chat generation, proceeding immediately")
 
-            # Cache settings
             chat_api.set_gen_params(**cfg)
 
             max_mp = cfg.get('max_image_mp', 1.0)
             token_limit = cfg.get('token_limit', 4096)
 
-            if image is not None and hasattr(image, 'shape'):
-                print(f"[iz_chat] Settings cached, {image.shape[0]} images, max_image_mp={max_mp}, token_limit={token_limit}")
-            else:
-                print(f"[iz_chat] Settings cached, no images, max_image_mp={max_mp}, token_limit={token_limit}")
+            if chat_api.dev:
+                if image is not None and hasattr(image, 'shape'):
+                    print(f"[iz_chat] Settings cached, {image.shape[0]} images, max_image_mp={max_mp}, token_limit={token_limit}")
+                else:
+                    print(f"[iz_chat] Settings cached, no images, max_image_mp={max_mp}, token_limit={token_limit}")
 
             try:
                 history = json.loads(chat_history) if chat_history else []
@@ -207,7 +207,6 @@ class LLMChatNode:
             return (full_chat, last_response)
 
         finally:
-            # Always clear workflow running flag
             chat_api.set_workflow_running(False)
 
     def format_chat(self, history):
@@ -229,7 +228,6 @@ class LLMChatNode:
             lines.append(f"{prefix}: {content}")
 
         return "\n\n".join(lines)
-
 
 NODE_CLASS_MAPPINGS = {
     "iz_chat": LLMChatNode,
