@@ -243,6 +243,96 @@ def set_clip_model(clip):
 def get_clip_model():
     return _cached_clip
 
+# --- VRAM release modes for the cached chat VLM -----------------------------
+# The chat VLM is loaded outside any workflow, so ComfyUI's automatic model
+# eviction does not reliably free it when a workflow later needs the VRAM.
+# These modes control when iz_chat force-releases it instead:
+#   "auto"          (default) keep the VLM in VRAM for fast consecutive chats,
+#                     but release it right before ANY workflow loads its own
+#                     models (works with or without an iz_chat node in the graph).
+#                     The VLM is reloaded automatically on the next chat message.
+#   "after_message" release the VLM immediately after every chat response.
+#   "never"         never release (legacy behaviour; may squeeze workflows).
+_vram_mode = "auto"
+_vram_mode_lock = threading.Lock()
+
+def set_vram_mode(mode):
+    global _vram_mode
+    if mode not in ("auto", "after_message", "never"):
+        return
+    with _vram_mode_lock:
+        _vram_mode = mode
+
+def get_vram_mode():
+    with _vram_mode_lock:
+        return _vram_mode
+
+def _release_chat_vlm(reason=""):
+    """Force-unload the cached chat VLM from GPU so workflows get full VRAM.
+    Safe no-op when the model is not resident; never raises."""
+    try:
+        clip = _cached_clip
+        if clip is None:
+            return False
+        patcher = getattr(clip, "patcher", None)
+        if patcher is None:
+            return False
+        mm = comfy.model_management
+        resident = any(getattr(lm, "model", None) is patcher
+                       for lm in getattr(mm, "current_loaded_models", []))
+        if not resident:
+            return False
+        mm.unload_model_and_clones(patcher)
+        if dev:
+            print(f"[iz_chat API] Released chat VLM from GPU ({reason})")
+        return True
+    except Exception as e:
+        if dev:
+            print(f"[iz_chat API] _release_chat_vlm error: {e}")
+        return False
+
+def _maybe_release_vlm_for_load(models):
+    """Called before every load_models_gpu(): in "auto" mode, release the chat
+    VLM when a workflow is about to load its own models so it gets the VRAM."""
+    if get_vram_mode() != "auto":
+        return
+    if is_chat_generating():
+        return  # never interfere with an in-flight chat generation
+    clip = _cached_clip
+    if clip is None:
+        return
+    patcher = getattr(clip, "patcher", None)
+    if patcher is None:
+        return
+    for m in (models or []):
+        if m is patcher:
+            return  # the VLM itself is being loaded - keep it
+    _release_chat_vlm(reason="workflow is loading models")
+
+_original_load_models_gpu = None
+
+def _install_vram_release_hook():
+    """Wrap comfy.model_management.load_models_gpu so any model load can first
+    free the chat VLM. Every ComfyUI call site uses the module-qualified form,
+    so this catches all of them. Runs in the same thread as the load (no races),
+    and any error is swallowed - model loading always proceeds unchanged."""
+    global _original_load_models_gpu
+    if _original_load_models_gpu is not None:
+        return
+    mm = comfy.model_management
+    _original_load_models_gpu = mm.load_models_gpu
+
+    def hooked_load_models_gpu(models, *args, **kwargs):
+        try:
+            _maybe_release_vlm_for_load(models)
+        except Exception:
+            pass
+        return _original_load_models_gpu(models, *args, **kwargs)
+
+    mm.load_models_gpu = hooked_load_models_gpu
+
+_install_vram_release_hook()
+
 def set_gen_params(**kwargs):
     global _cached_params
     _cached_params.update(kwargs)
@@ -422,6 +512,39 @@ def _finish_progress():
     global _progress
     _progress['active'] = False
 
+def _install_chat_progress_suppressor():
+    """Silence the global progress-bar hook while chat generation is in flight.
+
+    comfy.utils.ProgressBar captures the global hook at construction and fires it on every
+    update; main.py's hook forwards each call as a WS "progress" event. With no workflow
+    execution in flight the hook falls back to server.last_prompt_id, so any ProgressBar
+    created during chat would emit progress with a stale prompt_id. The frontend's
+    handleProgress() then pins its active-job pointer to that stale id, which makes the next
+    workflow run's "executed" events fail the active-job check and node previews stop
+    updating. Events are passed through only when a real execution context exists, so genuine
+    workflow progress is never suppressed. Returns the previous hook for the caller to restore.
+    """
+    original = comfy.utils.PROGRESS_BAR_HOOK
+    state = {"logged": False}
+
+    def _guarded_hook(value, total, preview_image, prompt_id=None, node_id=None):
+        try:
+            from comfy_execution.utils import get_executing_context
+            if original is not None and get_executing_context() is not None:
+                original(value, total, preview_image, prompt_id, node_id)
+            elif dev and not state["logged"]:
+                state["logged"] = True
+                print("[iz_chat API] Suppressed a stray progress event during chat "
+                      "(it would carry a stale prompt_id and break node previews)")
+        except Exception:
+            pass
+
+    comfy.utils.PROGRESS_BAR_HOOK = _guarded_hook
+    return original
+
+def _restore_progress_hook(original):
+    comfy.utils.PROGRESS_BAR_HOOK = original
+
 def do_generate_sync(system_prompt, chat_history, image_b64=None,
                      seed_override=None, force_new_seed=False,
                      max_image_mp=None, max_length=None, seed=None):
@@ -434,12 +557,19 @@ def do_generate_sync(system_prompt, chat_history, image_b64=None,
     if dev:
         print("[iz_chat API] Generation started, workflow will wait if triggered")
 
+    # Chat generation runs outside any workflow execution, so suppress the progress hook here:
+    # without this, ProgressBar events emitted during chat carry a stale prompt_id and wedge the
+    # frontend's active-job pointer, breaking node previews on the next workflow run.
+    _prev_progress_hook = _install_chat_progress_suppressor()
     try:
         return _do_generate_inner(system_prompt, chat_history, image_b64,
                                   seed_override, force_new_seed,
                                   max_image_mp, max_length, seed)
     finally:
+        _restore_progress_hook(_prev_progress_hook)
         _set_generating(False)
+        if get_vram_mode() == "after_message":
+            _release_chat_vlm(reason="after_message mode")
         if dev:
             print("[iz_chat API] Generation finished, workflow can proceed")
 
@@ -643,6 +773,7 @@ async def status(request):
         'model_loaded': _cached_clip is not None,
         'token_limit': _cached_params.get('token_limit', 4096),
         'is_generating': is_chat_generating(),
+        'vram_mode': get_vram_mode(),
         'dev': dev,
     })
 
